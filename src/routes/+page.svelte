@@ -51,11 +51,13 @@
   // UI state
   let showDebug = false;
   let showRecalibrate = false;
+  let showSetHistory = false;
   let jointAngles: { leftElbow: number; rightElbow: number; leftHip: number; rightHip: number } | null = null;
 
   // DOM elements
   let videoElement: HTMLVideoElement;
   let canvasElement: HTMLCanvasElement;
+  let containerElement: HTMLDivElement;
   let ctx: CanvasRenderingContext2D | null = null;
 
   // Core systems
@@ -79,7 +81,10 @@
   // Colors
   const COPPER = '#b87333';
   const COPPER_LIGHT = '#d4956b';
-  const DARK_PANEL = 'rgba(31, 31, 31, 0.9)';
+
+  // Canvas sizing
+  let canvasWidth = 640;
+  let canvasHeight = 480;
 
   onMount(async () => {
     if (!browser) return;
@@ -104,6 +109,10 @@
     // Initialize canvas
     ctx = canvasElement.getContext('2d');
 
+    // Handle resize
+    handleResize();
+    window.addEventListener('resize', handleResize);
+
     // Load MediaPipe
     await loadMediaPipe();
 
@@ -118,10 +127,23 @@
     if (cameraInstance) {
       cameraInstance.stop();
     }
+    if (browser) {
+      window.removeEventListener('resize', handleResize);
+    }
   });
 
+  function handleResize() {
+    if (!containerElement) return;
+    const rect = containerElement.getBoundingClientRect();
+    canvasWidth = rect.width;
+    canvasHeight = rect.height;
+    if (canvasElement) {
+      canvasElement.width = canvasWidth;
+      canvasElement.height = canvasHeight;
+    }
+  }
+
   async function loadMediaPipe() {
-    // Load scripts dynamically
     const scripts = [
       'https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js',
       'https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.js'
@@ -137,7 +159,6 @@
       });
     }
 
-    // Wait for globals to be available
     await new Promise<void>((resolve) => {
       const check = () => {
         if (window.Holistic && window.Camera) {
@@ -154,15 +175,17 @@
     sessionState = 'COUNTDOWN';
     countdownValue = 3;
 
-    // Start camera first
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: 640, height: 480 }
+        video: {
+          facingMode: 'user',
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        }
       });
       videoElement.srcObject = stream;
       await videoElement.play();
 
-      // Initialize Holistic
       holisticInstance = new window.Holistic({
         locateFile: (file: string) =>
           `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`
@@ -179,15 +202,14 @@
 
       holisticInstance.onResults(handleHolisticResults);
 
-      // Start camera processing
       cameraInstance = new window.Camera(videoElement, {
         onFrame: async () => {
           if (holisticInstance && sessionState !== 'IDLE') {
             await holisticInstance.send({ image: videoElement });
           }
         },
-        width: 640,
-        height: 480
+        width: 1280,
+        height: 720
       });
 
       await cameraInstance.start();
@@ -197,13 +219,11 @@
       return;
     }
 
-    // Countdown
     for (let i = 3; i > 0; i--) {
       countdownValue = i;
       await new Promise((r) => setTimeout(r, 1000));
     }
 
-    // Start calibration
     sessionState = 'CALIBRATING';
     calibration.startCalibration();
   }
@@ -216,20 +236,18 @@
       faceLandmarks: results.faceLandmarks || null
     };
 
-    // Handle calibration
     if (sessionState === 'CALIBRATING' && processed.poseLandmarks) {
       const complete = calibration.addSample(processed.poseLandmarks);
       if (complete) {
         const calData = calibration.getCalibrationData();
         if (calData) {
-          fingerTracker.setPixelsPerMeter(calData.pixelsPerMeter * canvasElement.height);
+          fingerTracker.setPixelsPerMeter(calData.pixelsPerMeter * canvasHeight);
         }
         sessionState = 'READY';
       }
       return;
     }
 
-    // Handle active tracking
     if (sessionState === 'READY' || sessionState === 'ACTIVE_SET') {
       processFrame(processed);
     }
@@ -238,7 +256,6 @@
   function processFrame(results: HolisticResults) {
     const now = performance.now();
 
-    // Get finger position
     const handLandmarks =
       activeHand === 'left'
         ? results.leftHandLandmarks
@@ -249,17 +266,16 @@
     if (handLandmarks && handLandmarks.length > HandLandmark.MIDDLE_FINGER_TIP) {
       const tip = handLandmarks[HandLandmark.MIDDLE_FINGER_TIP];
       fingerPos = {
-        x: tip.x * canvasElement.width,
-        y: tip.y * canvasElement.height
+        x: tip.x * canvasWidth,
+        y: tip.y * canvasHeight
       };
     } else if (results.poseLandmarks) {
-      // Fallback to wrist
       const wristIdx =
         activeHand === 'left' ? PoseLandmark.LEFT_WRIST : PoseLandmark.RIGHT_WRIST;
       const wrist = results.poseLandmarks[wristIdx];
       fingerPos = {
-        x: wrist.x * canvasElement.width,
-        y: wrist.y * canvasElement.height
+        x: wrist.x * canvasWidth,
+        y: wrist.y * canvasHeight
       };
     }
 
@@ -268,7 +284,6 @@
       currentVelocity = tracked.speed;
       trail = fingerTracker.getTrail();
 
-      // Check for set start/end
       if (sessionState === 'READY') {
         if (fingerTracker.isMovingUp() && conditions.nearFloor) {
           sessionState = 'ACTIVE_SET';
@@ -278,35 +293,26 @@
           repCount = 0;
         }
       } else if (sessionState === 'ACTIVE_SET') {
-        // Check for set end
         if (
           fingerTracker.isStatic() &&
-          calibration.isNearFloor(fingerPos.y / canvasElement.height)
+          calibration.isNearFloor(fingerPos.y / canvasHeight)
         ) {
           showRecalibrate = true;
-          // End set after prolonged static at floor
-          if (fingerTracker.isStatic()) {
-            // Could add timer here for auto-end
-          }
         } else {
           showRecalibrate = false;
         }
       }
     }
 
-    // Update state machine
     if (sessionState === 'ACTIVE_SET' && results.poseLandmarks) {
       stateMachine.update(results, fingerTracker, calibration, activeHand);
       currentPhase = stateMachine.getPhase();
       conditions = stateMachine.getConditions();
       peakVelocity = Math.max(peakVelocity, stateMachine.getPeakVelocity());
       repCount = stateMachine.getCurrentRepNumber();
-
-      // Calculate power
       currentPower = kettlebellMass * 9.81 * currentVelocity;
     }
 
-    // Get joint angles for debug
     if (showDebug && results.poseLandmarks) {
       jointAngles = calculateAngles(results.poseLandmarks);
     }
@@ -353,21 +359,17 @@
 
     if (!ctx || !canvasElement) return;
 
-    // Clear
-    ctx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
 
-    // Draw video (mirrored)
     if (videoElement && videoElement.readyState >= 2) {
       ctx.save();
       ctx.scale(-1, 1);
-      ctx.drawImage(videoElement, -canvasElement.width, 0, canvasElement.width, canvasElement.height);
+      ctx.drawImage(videoElement, -canvasWidth, 0, canvasWidth, canvasHeight);
       ctx.restore();
     }
 
-    // Draw trail
     drawTrail();
 
-    // Draw debug overlay
     if (showDebug) {
       drawDebugSkeleton();
     }
@@ -377,17 +379,17 @@
     if (!ctx || trail.length < 2) return;
 
     ctx.beginPath();
-    ctx.moveTo(canvasElement.width - trail[0].x, trail[0].y);
+    ctx.moveTo(canvasWidth - trail[0].x, trail[0].y);
 
     for (let i = 1; i < trail.length; i++) {
       const p = trail[i];
-      ctx.lineTo(canvasElement.width - p.x, p.y);
+      ctx.lineTo(canvasWidth - p.x, p.y);
     }
 
     ctx.strokeStyle = COPPER;
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 4;
     ctx.lineCap = 'round';
-    ctx.globalAlpha = 0.7;
+    ctx.globalAlpha = 0.8;
     ctx.stroke();
     ctx.globalAlpha = 1;
   }
@@ -399,8 +401,6 @@
     if (!results?.poseLandmarks) return;
 
     const pose = results.poseLandmarks;
-    const w = canvasElement.width;
-    const h = canvasElement.height;
 
     const drawLine = (i1: number, i2: number) => {
       const p1 = pose[i1];
@@ -408,40 +408,33 @@
       if (!p1 || !p2) return;
 
       ctx!.beginPath();
-      ctx!.moveTo(w - p1.x * w, p1.y * h);
-      ctx!.lineTo(w - p2.x * w, p2.y * h);
+      ctx!.moveTo(canvasWidth - p1.x * canvasWidth, p1.y * canvasHeight);
+      ctx!.lineTo(canvasWidth - p2.x * canvasWidth, p2.y * canvasHeight);
       ctx!.strokeStyle = COPPER;
       ctx!.lineWidth = 2;
       ctx!.stroke();
     };
 
-    // Draw skeleton connections
-    // Arms
     drawLine(PoseLandmark.LEFT_SHOULDER, PoseLandmark.LEFT_ELBOW);
     drawLine(PoseLandmark.LEFT_ELBOW, PoseLandmark.LEFT_WRIST);
     drawLine(PoseLandmark.RIGHT_SHOULDER, PoseLandmark.RIGHT_ELBOW);
     drawLine(PoseLandmark.RIGHT_ELBOW, PoseLandmark.RIGHT_WRIST);
-
-    // Torso
     drawLine(PoseLandmark.LEFT_SHOULDER, PoseLandmark.RIGHT_SHOULDER);
     drawLine(PoseLandmark.LEFT_SHOULDER, PoseLandmark.LEFT_HIP);
     drawLine(PoseLandmark.RIGHT_SHOULDER, PoseLandmark.RIGHT_HIP);
     drawLine(PoseLandmark.LEFT_HIP, PoseLandmark.RIGHT_HIP);
-
-    // Legs
     drawLine(PoseLandmark.LEFT_HIP, PoseLandmark.LEFT_KNEE);
     drawLine(PoseLandmark.LEFT_KNEE, PoseLandmark.LEFT_ANKLE);
     drawLine(PoseLandmark.RIGHT_HIP, PoseLandmark.RIGHT_KNEE);
     drawLine(PoseLandmark.RIGHT_KNEE, PoseLandmark.RIGHT_ANKLE);
 
-    // Draw angle labels
     if (jointAngles) {
       const drawAngle = (idx: number, angle: number) => {
         const p = pose[idx];
         if (!p) return;
-        ctx!.font = '12px monospace';
+        ctx!.font = '14px monospace';
         ctx!.fillStyle = COPPER_LIGHT;
-        ctx!.fillText(`${angle}°`, w - p.x * w + 5, p.y * h - 5);
+        ctx!.fillText(`${angle}°`, canvasWidth - p.x * canvasWidth + 8, p.y * canvasHeight - 8);
       };
 
       drawAngle(PoseLandmark.LEFT_ELBOW, jointAngles.leftElbow);
@@ -469,7 +462,6 @@
     completedSets.push(setData);
     completedSets = completedSets;
 
-    // Silent Notion POST
     postToNotion(setData);
 
     setNumber++;
@@ -478,10 +470,7 @@
   }
 
   async function postToNotion(setData: SetData) {
-    // This would use environment variables in production
-    // Silent fail - don't interrupt UX
     try {
-      // Placeholder for Notion API call
       console.log('Would POST to Notion:', setData);
     } catch (e) {
       console.warn('Notion POST failed:', e);
@@ -547,249 +536,277 @@
 
 <svelte:head>
   <title>Iron Eye - VBT Snatch Tracker</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 </svelte:head>
 
-<div class="min-h-screen bg-black text-gray-300 flex flex-col">
-  <!-- Header -->
-  <header class="flex items-center justify-between p-4 bg-gray-900/80">
-    <h1 class="text-xl font-bold tracking-tight">
-      <span class="text-orange-600">IRON</span> EYE
-    </h1>
+<!-- Fullscreen container -->
+<div
+  bind:this={containerElement}
+  class="fixed inset-0 bg-black overflow-hidden"
+>
+  <!-- Hidden video element -->
+  <video bind:this={videoElement} class="hidden" playsinline muted></video>
 
-    <div class="flex items-center gap-4">
+  <!-- Fullscreen canvas -->
+  <canvas
+    bind:this={canvasElement}
+    width={canvasWidth}
+    height={canvasHeight}
+    class="absolute inset-0 w-full h-full object-cover"
+  ></canvas>
+
+  <!-- Safe area wrapper for all overlays -->
+  <div class="absolute inset-0 flex flex-col pointer-events-none" style="padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);">
+
+    <!-- TOP BAR: Logo + Debug toggle -->
+    <div class="flex items-center justify-between p-3 pointer-events-auto">
+      <h1 class="text-lg font-bold tracking-tight drop-shadow-lg">
+        <span class="text-orange-600">IRON</span><span class="text-gray-300"> EYE</span>
+      </h1>
+
       {#if sessionState !== 'IDLE'}
         <button
           on:click={() => (showDebug = !showDebug)}
-          class="px-3 py-1 text-sm border border-orange-600/50 rounded hover:bg-orange-600/20 transition-colors font-mono"
+          class="px-3 py-1.5 text-xs font-mono bg-black/50 border border-orange-600/50 rounded-full backdrop-blur-sm active:bg-orange-600/30"
         >
           {showDebug ? 'HIDE' : 'DEBUG'}
         </button>
       {/if}
     </div>
-  </header>
 
-  <!-- Main Content -->
-  <main class="flex-1 relative">
-    <!-- Video/Canvas Container -->
-    <div class="relative w-full aspect-[4/3] max-h-[70vh] bg-gray-900">
-      <video bind:this={videoElement} class="hidden" playsinline muted></video>
-      <canvas
-        bind:this={canvasElement}
-        width={640}
-        height={480}
-        class="w-full h-full object-contain"
-      ></canvas>
+    <!-- MIDDLE: Main content area (flex-1) -->
+    <div class="flex-1 relative">
 
-      <!-- Countdown Overlay -->
+      <!-- IDLE: Start screen overlay -->
+      {#if sessionState === 'IDLE'}
+        <div class="absolute inset-0 flex flex-col items-center justify-center bg-black/60 backdrop-blur-sm pointer-events-auto">
+          <h2 class="text-3xl font-bold text-orange-600 mb-8">IRON EYE</h2>
+
+          <div class="w-72 space-y-4 px-4">
+            <div class="flex items-center justify-between bg-black/50 rounded-lg px-4 py-3">
+              <label class="text-sm text-gray-400">Height</label>
+              <div class="flex items-center gap-2">
+                <input
+                  type="number"
+                  bind:value={userHeight}
+                  step="0.01"
+                  min="1.0"
+                  max="2.5"
+                  class="w-20 px-2 py-1 bg-gray-800/80 border border-gray-700 rounded text-center font-mono text-white"
+                />
+                <span class="text-gray-500 text-sm">m</span>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between bg-black/50 rounded-lg px-4 py-3">
+              <label class="text-sm text-gray-400">Kettlebell</label>
+              <div class="flex items-center gap-2">
+                <input
+                  type="number"
+                  bind:value={kettlebellMass}
+                  step="2"
+                  min="4"
+                  max="48"
+                  class="w-16 px-2 py-1 bg-gray-800/80 border border-gray-700 rounded text-center font-mono text-white"
+                />
+                <span class="text-gray-500 text-sm">kg</span>
+              </div>
+            </div>
+
+            <button
+              on:click={startSession}
+              class="w-full py-4 mt-4 bg-orange-600 active:bg-orange-700 text-white font-bold rounded-xl text-lg shadow-lg shadow-orange-600/30"
+            >
+              START SESSION
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      <!-- COUNTDOWN overlay -->
       {#if sessionState === 'COUNTDOWN'}
-        <div class="absolute inset-0 flex items-center justify-center bg-black/70">
-          <span class="text-8xl font-bold text-orange-600 animate-pulse">
+        <div class="absolute inset-0 flex items-center justify-center bg-black/70 pointer-events-auto">
+          <span class="text-9xl font-bold text-orange-600 animate-pulse drop-shadow-2xl">
             {countdownValue}
           </span>
         </div>
       {/if}
 
-      <!-- Calibrating Overlay -->
+      <!-- CALIBRATING overlay -->
       {#if sessionState === 'CALIBRATING'}
-        <div class="absolute inset-0 flex flex-col items-center justify-center bg-black/70">
-          <p class="text-2xl text-gray-300 mb-4">Stand Tall</p>
-          <div class="w-48 h-2 bg-gray-700 rounded-full overflow-hidden">
+        <div class="absolute inset-0 flex flex-col items-center justify-center bg-black/70 pointer-events-auto">
+          <p class="text-3xl text-white font-bold mb-6 drop-shadow-lg">Stand Tall</p>
+          <div class="w-56 h-3 bg-gray-800 rounded-full overflow-hidden shadow-inner">
             <div
-              class="h-full bg-orange-600 transition-all duration-200"
+              class="h-full bg-orange-600 transition-all duration-200 shadow-lg"
               style="width: {calibration?.getProgress() * 100 || 0}%"
             ></div>
           </div>
-          <p class="text-sm text-gray-500 mt-2">Calibrating height...</p>
+          <p class="text-sm text-gray-400 mt-3">Calibrating height...</p>
         </div>
       {/if}
 
-      <!-- Stats Overlay (Top Left) -->
+      <!-- STATS: Top-left velocity display -->
       {#if sessionState === 'ACTIVE_SET' || sessionState === 'READY'}
-        <div class="absolute top-4 left-4 space-y-2">
-          <div class="bg-gray-900/80 px-4 py-2 rounded">
-            <p class="text-xs text-gray-500 uppercase tracking-wider">Velocity</p>
-            <p class="text-3xl font-mono text-orange-600">
+        <div class="absolute top-2 left-3 space-y-2 pointer-events-none">
+          <div class="bg-black/60 backdrop-blur-sm px-4 py-2 rounded-xl">
+            <p class="text-[10px] text-gray-500 uppercase tracking-wider">Velocity</p>
+            <p class="text-4xl font-mono text-orange-600 font-bold leading-tight">
               {currentVelocity.toFixed(2)}
-              <span class="text-sm text-gray-500">m/s</span>
             </p>
+            <p class="text-xs text-gray-500">m/s</p>
           </div>
 
-          <div class="bg-gray-900/80 px-4 py-2 rounded">
-            <p class="text-xs text-gray-500 uppercase tracking-wider">Peak</p>
-            <p class="text-2xl font-mono text-orange-500">
+          <div class="bg-black/60 backdrop-blur-sm px-4 py-2 rounded-xl">
+            <p class="text-[10px] text-gray-500 uppercase tracking-wider">Peak</p>
+            <p class="text-2xl font-mono text-orange-500 font-bold leading-tight">
               {peakVelocity.toFixed(2)}
-              <span class="text-sm text-gray-500">m/s</span>
             </p>
           </div>
-
-          {#if sessionState === 'ACTIVE_SET'}
-            <div class="bg-gray-900/80 px-4 py-2 rounded">
-              <p class="text-xs text-gray-500 uppercase tracking-wider">Reps</p>
-              <p class="text-2xl font-mono text-gray-300">{repCount}</p>
-            </div>
-          {/if}
         </div>
       {/if}
 
-      <!-- Phase Indicator (Top Right) -->
+      <!-- REP COUNTER: Top-right -->
       {#if sessionState === 'ACTIVE_SET'}
-        <div class="absolute top-4 right-4 bg-gray-900/80 px-4 py-2 rounded">
-          <p class="text-xs text-gray-500 uppercase tracking-wider">Phase</p>
-          <p class="text-lg font-mono {getPhaseColor(currentPhase)}">
-            {currentPhase.replace(/_/g, ' ')}
-          </p>
+        <div class="absolute top-2 right-3 pointer-events-none">
+          <div class="bg-black/60 backdrop-blur-sm px-5 py-3 rounded-xl text-center">
+            <p class="text-5xl font-mono text-white font-bold">{repCount}</p>
+            <p class="text-[10px] text-gray-500 uppercase tracking-wider">Reps</p>
+          </div>
         </div>
       {/if}
 
-      <!-- Recalibrate Button -->
-      {#if showRecalibrate && sessionState === 'READY'}
-        <div class="absolute bottom-20 left-1/2 -translate-x-1/2">
+      <!-- PHASE: Below rep counter -->
+      {#if sessionState === 'ACTIVE_SET'}
+        <div class="absolute top-28 right-3 pointer-events-none">
+          <div class="bg-black/60 backdrop-blur-sm px-3 py-2 rounded-lg">
+            <p class="text-xs font-mono {getPhaseColor(currentPhase)}">
+              {currentPhase.replace(/_/g, ' ')}
+            </p>
+          </div>
+        </div>
+      {/if}
+
+      <!-- READY state: Hand toggle + instructions -->
+      {#if sessionState === 'READY'}
+        <div class="absolute top-2 right-3 pointer-events-auto">
+          <button
+            on:click={toggleHand}
+            class="bg-black/60 backdrop-blur-sm px-4 py-2 rounded-xl border border-orange-600/50 active:bg-orange-600/30"
+          >
+            <p class="text-[10px] text-gray-500 uppercase">Hand</p>
+            <p class="text-lg font-bold text-orange-600 uppercase">{activeHand}</p>
+          </button>
+        </div>
+
+        <div class="absolute bottom-32 left-0 right-0 flex justify-center pointer-events-none">
+          <div class="bg-black/60 backdrop-blur-sm px-6 py-3 rounded-xl text-center">
+            <p class="text-gray-300 text-sm">Position kettlebell</p>
+            <p class="text-gray-500 text-xs mt-1">Auto-starts on first lift</p>
+          </div>
+        </div>
+      {/if}
+
+      <!-- RECALIBRATE button (when static at floor) -->
+      {#if showRecalibrate && (sessionState === 'READY' || sessionState === 'ACTIVE_SET')}
+        <div class="absolute bottom-32 left-1/2 -translate-x-1/2 pointer-events-auto">
           <button
             on:click={recalibrate}
-            class="px-4 py-2 bg-gray-800 border border-orange-600/50 rounded text-sm hover:bg-orange-600/20 transition-colors"
+            class="px-5 py-2 bg-black/60 backdrop-blur-sm border border-orange-600/50 rounded-full text-sm text-gray-300 active:bg-orange-600/30"
           >
             Recalibrate
           </button>
         </div>
       {/if}
-
-      <!-- Debug Dashboard -->
-      {#if showDebug && (sessionState === 'ACTIVE_SET' || sessionState === 'READY')}
-        <div class="absolute bottom-0 left-0 right-0 bg-gray-900/90 p-4">
-          <div class="flex flex-wrap gap-4 text-xs font-mono">
-            <div class="flex items-center gap-2">
-              <span class={conditions.nearFloor ? 'text-green-400' : 'text-red-400'}>
-                {conditions.nearFloor ? '✓' : '✗'}
-              </span>
-              <span class="text-gray-400">Near Floor</span>
-            </div>
-            <div class="flex items-center gap-2">
-              <span class={conditions.elbowStraight ? 'text-green-400' : 'text-red-400'}>
-                {conditions.elbowStraight ? '✓' : '✗'}
-              </span>
-              <span class="text-gray-400">Elbow Straight</span>
-            </div>
-            <div class="flex items-center gap-2">
-              <span class={conditions.hipsHinged ? 'text-green-400' : 'text-red-400'}>
-                {conditions.hipsHinged ? '✓' : '✗'}
-              </span>
-              <span class="text-gray-400">Hips Hinged</span>
-            </div>
-            <div class="flex items-center gap-2">
-              <span class={conditions.movingUp ? 'text-green-400' : 'text-red-400'}>
-                {conditions.movingUp ? '✓' : '✗'}
-              </span>
-              <span class="text-gray-400">Moving Up</span>
-            </div>
-            <div class="flex items-center gap-2">
-              <span class={conditions.lockoutHold ? 'text-green-400' : 'text-red-400'}>
-                {conditions.lockoutHold ? '✓' : '✗'}
-              </span>
-              <span class="text-gray-400">Lockout Hold</span>
-            </div>
-          </div>
-
-          {#if jointAngles}
-            <div class="mt-2 flex gap-4 text-xs font-mono text-orange-500">
-              <span>L.Elbow: {jointAngles.leftElbow}°</span>
-              <span>R.Elbow: {jointAngles.rightElbow}°</span>
-              <span>L.Hip: {jointAngles.leftHip}°</span>
-              <span>R.Hip: {jointAngles.rightHip}°</span>
-            </div>
-          {/if}
-        </div>
-      {/if}
     </div>
 
-    <!-- Controls -->
-    <div class="p-4 bg-gray-900/80 space-y-4">
-      {#if sessionState === 'IDLE'}
-        <div class="flex flex-col gap-4">
-          <div class="flex items-center gap-4">
-            <label class="text-sm text-gray-500">Height (m):</label>
-            <input
-              type="number"
-              bind:value={userHeight}
-              step="0.01"
-              min="1.0"
-              max="2.5"
-              class="w-20 px-2 py-1 bg-gray-800 border border-gray-700 rounded text-center font-mono"
-            />
+    <!-- BOTTOM BAR -->
+    <div class="p-3 pointer-events-auto">
 
-            <label class="text-sm text-gray-500">KB (kg):</label>
-            <input
-              type="number"
-              bind:value={kettlebellMass}
-              step="2"
-              min="4"
-              max="48"
-              class="w-16 px-2 py-1 bg-gray-800 border border-gray-700 rounded text-center font-mono"
-            />
-          </div>
-
-          <button
-            on:click={startSession}
-            class="w-full py-4 bg-orange-600 hover:bg-orange-700 text-white font-bold rounded-lg transition-colors text-lg"
-          >
-            START SESSION
-          </button>
-        </div>
-      {/if}
-
-      {#if sessionState === 'READY'}
-        <div class="text-center">
-          <p class="text-gray-400">Position kettlebell and begin when ready</p>
-          <p class="text-sm text-gray-600 mt-1">Set will auto-start on first lift</p>
-        </div>
-
-        <div class="flex gap-4">
-          <button
-            on:click={toggleHand}
-            class="flex-1 py-3 border border-orange-600/50 rounded hover:bg-orange-600/20 transition-colors"
-          >
-            Hand: <span class="font-bold text-orange-600 uppercase">{activeHand}</span>
-          </button>
-        </div>
-      {/if}
-
+      <!-- END SET button -->
       {#if sessionState === 'ACTIVE_SET'}
         <button
           on:click={endSet}
-          class="w-full py-4 bg-gray-800 border-2 border-orange-600 hover:bg-orange-600/20 text-orange-600 font-bold rounded-lg transition-colors"
+          class="w-full py-4 bg-black/60 backdrop-blur-sm border-2 border-orange-600 text-orange-600 font-bold rounded-xl text-lg active:bg-orange-600/30"
         >
           END SET
         </button>
       {/if}
 
-      {#if completedSets.length > 0}
-        <div class="border-t border-gray-800 pt-4">
-          <div class="flex items-center justify-between mb-2">
-            <h3 class="text-sm text-gray-500 uppercase tracking-wider">Completed Sets</h3>
-            <button
-              on:click={exportCSV}
-              class="text-xs px-3 py-1 border border-gray-700 rounded hover:border-orange-600/50 transition-colors"
-            >
-              Export CSV
-            </button>
-          </div>
-
-          <div class="space-y-2">
-            {#each completedSets as set}
-              <div class="flex items-center justify-between bg-gray-800/50 px-3 py-2 rounded text-sm">
-                <span class="text-gray-400">Set {set.setNumber}</span>
-                <span class="font-mono">{set.reps.length} reps</span>
-                <span class="font-mono text-orange-600">{set.avgPeakVelocity.toFixed(2)} m/s avg</span>
-                <span class="text-xs text-gray-600 uppercase">{set.hand}</span>
-              </div>
-            {/each}
-          </div>
+      <!-- History toggle + Export (when sets completed) -->
+      {#if completedSets.length > 0 && sessionState !== 'IDLE'}
+        <div class="flex gap-3 mt-3">
+          <button
+            on:click={() => showSetHistory = !showSetHistory}
+            class="flex-1 py-3 bg-black/60 backdrop-blur-sm border border-gray-700 rounded-xl text-sm text-gray-400 active:bg-gray-800/80"
+          >
+            {showSetHistory ? 'Hide' : 'History'} ({completedSets.length})
+          </button>
+          <button
+            on:click={exportCSV}
+            class="px-6 py-3 bg-black/60 backdrop-blur-sm border border-gray-700 rounded-xl text-sm text-gray-400 active:bg-gray-800/80"
+          >
+            CSV
+          </button>
         </div>
       {/if}
     </div>
-  </main>
-</div>
 
-<style>
-  /* Tailwind handles all styles - this block intentionally minimal */
-</style>
+    <!-- DEBUG DASHBOARD (bottom overlay) -->
+    {#if showDebug && (sessionState === 'ACTIVE_SET' || sessionState === 'READY')}
+      <div class="absolute bottom-24 left-3 right-3 bg-black/80 backdrop-blur-sm rounded-xl p-3 pointer-events-none">
+        <div class="grid grid-cols-3 gap-2 text-xs font-mono">
+          <div class="flex items-center gap-1.5">
+            <span class={conditions.nearFloor ? 'text-green-400' : 'text-red-500'}>●</span>
+            <span class="text-gray-400">Floor</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class={conditions.elbowStraight ? 'text-green-400' : 'text-red-500'}>●</span>
+            <span class="text-gray-400">Elbow</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class={conditions.hipsHinged ? 'text-green-400' : 'text-red-500'}>●</span>
+            <span class="text-gray-400">Hips</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class={conditions.movingUp ? 'text-green-400' : 'text-red-500'}>●</span>
+            <span class="text-gray-400">Up</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class={conditions.lockoutHold ? 'text-green-400' : 'text-red-500'}>●</span>
+            <span class="text-gray-400">Lock</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class={conditions.armOverhead ? 'text-green-400' : 'text-red-500'}>●</span>
+            <span class="text-gray-400">Over</span>
+          </div>
+        </div>
+
+        {#if jointAngles}
+          <div class="mt-2 pt-2 border-t border-gray-700 flex justify-between text-[10px] font-mono text-orange-500">
+            <span>L.E {jointAngles.leftElbow}°</span>
+            <span>R.E {jointAngles.rightElbow}°</span>
+            <span>L.H {jointAngles.leftHip}°</span>
+            <span>R.H {jointAngles.rightHip}°</span>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- SET HISTORY PANEL (slide up) -->
+    {#if showSetHistory && completedSets.length > 0}
+      <div class="absolute bottom-24 left-3 right-3 bg-black/90 backdrop-blur-sm rounded-xl p-3 max-h-48 overflow-y-auto pointer-events-auto">
+        <div class="space-y-2">
+          {#each completedSets as set}
+            <div class="flex items-center justify-between text-sm py-2 border-b border-gray-800 last:border-0">
+              <span class="text-gray-500">Set {set.setNumber}</span>
+              <span class="font-mono text-gray-300">{set.reps.length} reps</span>
+              <span class="font-mono text-orange-600">{set.avgPeakVelocity.toFixed(2)} m/s</span>
+              <span class="text-[10px] text-gray-600 uppercase">{set.hand}</span>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+  </div>
+</div>
